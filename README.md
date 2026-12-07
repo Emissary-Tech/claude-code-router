@@ -98,9 +98,10 @@ The plugin is active as soon as it is installed. Tested on Claude Code 2.1.337.
 
 - **The status line** shows each step's model and effort and why Emissary chose
   it, for example `emissary: claude-haiku-5-5 @low (cheapest_confident)`.
-- **The savings line** above the prompt compares what the turn and the session
-  cost as routed against the same tokens on the router's default model alone,
-  using your router's prices. It is an estimate: a single model would write
+- **The savings line** above the prompt compares what the session cost as
+  routed against the same tokens on the router's default model alone, using
+  your router's prices. When a step of the turn ran on a model other than the
+  default, it shows the turn's comparison too. It is an estimate: a single model would write
   answers of its own length and read more from its prompt cache.
 
 ## When something goes wrong
@@ -117,6 +118,9 @@ plugin.
 - **API key refused.** Same alert, asking you to check the key in the plugin's
   settings (`/plugin`, then `emissary-router`).
 - **Router not found.** Same alert, asking you to check the router name.
+- **A step fails at Anthropic** (overloaded, a dropped connection). Claude
+  Code retries it, and the plugin sends the retry to the next model in
+  Emissary's ranking for that step, then to the router's default.
 - **Emissary slow or unreachable.** If Emissary doesn't answer within 1.5
   seconds, the step goes ahead on its usual model.
 

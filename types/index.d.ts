@@ -1,7 +1,9 @@
 // What a turn's model requests cost as routed, and what the same tokens would have
 // cost on the router's default model alone, priced with the router's own prices.
 export type Spend = { routed: number; baseline: number }
-export type Savings = { baselineModel: string; turnId: string; turn: Spend; session: Spend }
+// turnRouted: a step of the turn ran on a model other than the default. Absent on a
+// value an earlier version stored, read as false.
+export type Savings = { baselineModel: string; turnId: string; turnRouted?: boolean; turn: Spend; session: Spend }
 
 declare module 'claude-code' {
   interface PluginState {

@@ -30,14 +30,25 @@ const CREDENTIAL_HEADERS = new Set(['authorization', 'x-api-key', 'cookie', 'pro
 type Candidate = { model: string; model_id?: string; effort?: string }
 type Proposal = { decision_id: string; reason?: string; candidates: Candidate[] }
 // One model request of a turn in flight, waiting for the decision its send was given.
-type Step = { loop: string; agentId?: string; sent?: boolean; decisionId?: string; candidates?: Candidate[] }
+type Step = {
+  loop: string
+  agentId?: string
+  sent?: boolean
+  decisionId?: string
+  candidates?: Candidate[]
+  // Which candidate the step is on: a failed send moves it to the next, then the default.
+  pick: number
+  // Set when the last send changed a thread's model or effort, which Anthropic refuses
+  // with a 400: the engine's resend as a new thread stays on the same candidate.
+  expectsThreadResend?: boolean
+}
 // What a thread was created with: Anthropic refuses a continuation that changes them.
 type ThreadPin = { model: unknown; output_config: unknown }
 type Prefix = { system?: unknown; tools?: unknown }
 // Dollars per million tokens.
 type Price = { input: number; output: number; cacheRead: number; cacheWrite: number }
 type RouterModel = { name: string; model_id?: string; input_per_mtok: number; output_per_mtok: number; cache_read_per_mtok: number; cache_write_per_mtok: number }
-type Pricing = { baselineModel: string; baseline: Price; byModelId: Map<string, Price> }
+type Pricing = { baselineModel: string; baselineModelId: string; baseline: Price; byModelId: Map<string, Price> }
 
 const savings = atom({ plugin: 'emissary-router', key: 'savings' } as const, null)
 const NO_SPEND: Spend = { routed: 0, baseline: 0 }
@@ -94,7 +105,8 @@ function loadPricing($: EngineInterface, emissary: Emissary) {
       }
       const baseline = config && byName.get(config.default)
       if (!config || !baseline) throw new Error('no prices')
-      return { baselineModel: config.default, baseline, byModelId }
+      const fallback = config.target_models.find(m => m.name === config.default)
+      return { baselineModel: config.default, baselineModelId: anthropicModelId(fallback?.model_id ?? config.default), baseline, byModelId }
     })
     .catch(() => {
       pricing = undefined
@@ -116,6 +128,7 @@ async function record($: EngineInterface, emissary: Emissary, turnId: string, is
     return {
       baselineModel: prices.baselineModel,
       turnId: isNewTurn ? turnId : last.turnId,
+      turnRouted: (!isNewTurn && last.turnRouted === true) || usage.model !== prices.baselineModelId,
       turn: add(isNewTurn ? NO_SPEND : last.turn, routed, baseline),
       session: add(last?.session ?? NO_SPEND, routed, baseline),
     }
@@ -140,7 +153,7 @@ export const register: Register = (on, options) => {
 
   on('turn.step', async function* ($, e, next) {
     if (!apiKey) return yield* next(e)
-    const step: Step = { loop: e.agentId ?? 'main', agentId: e.agentId }
+    const step: Step = { loop: e.agentId ?? 'main', agentId: e.agentId, pick: 0 }
     waiting.push(step)
     let response
     try {
@@ -184,6 +197,12 @@ export const register: Register = (on, options) => {
     if (!step) return next(e)
     const isResend = step.sent === true
     step.sent = true
+    // Only the expected thread refusal resends on the same candidate; any other resend
+    // follows a failure, so the step moves down the router's ranking.
+    if (isResend) {
+      if (step.expectsThreadResend) step.expectsThreadResend = false
+      else step.pick += 1
+    }
     let routeBody = request
     if (thread?.type === 'continue') {
       const history = await $.session.messages({ as: 'api', agentId: step.agentId })
@@ -218,7 +237,10 @@ export const register: Register = (on, options) => {
       })
       .catch(() => undefined)
     const proposal = await Promise.race([ask, $.clock.sleep(ROUTE_TIMEOUT_MS).then(() => undefined)])
-    const chosen = proposal?.candidates?.[0]
+    // Past the end of the ranking, the router's default.
+    const fallback = isResend && step.pick >= (proposal?.candidates.length ?? 0) ? await loadPricing($, emissary) : undefined
+    const chosen: Candidate | undefined =
+      proposal?.candidates[step.pick] ?? (fallback ? { model: fallback.baselineModel, model_id: fallback.baselineModelId } : proposal?.candidates.at(-1))
     const pin = threads.get(step.loop)
     const send = (routed: Record<string, unknown>) =>
       next({ ...e, init: { ...e.init, headers: sendHeaders, body: JSON.stringify(routed) } })
@@ -241,17 +263,28 @@ export const register: Register = (on, options) => {
     const created = { model: routed.model, output_config: routed.output_config }
     // A continuation that changes the thread's model or effort is refused with a 400, and
     // the engine resends the step as a new thread, which this hook routes with the same
-    // decision. That one refused request is the price of a switch.
+    // candidate. That one refused request is the price of a switch.
+    const current = pin ?? { model: request.model, output_config: request.output_config }
+    const isThreadSwitch =
+      thread.type === 'continue' &&
+      (current.model !== created.model || JSON.stringify(current.output_config) !== JSON.stringify(created.output_config))
     if (thread.type !== 'continue') threads.set(step.loop, created)
-    $.ui.status(`emissary: ${model}${chosen.effort ? ` @${chosen.effort}` : ''} (${proposal.reason ?? 'proposed'})`)
-    return send(routed)
+    const why = step.pick > 0 ? 'fallback after a failed send' : (proposal.reason ?? 'proposed')
+    $.ui.status(`emissary: ${model}${chosen.effort ? ` @${chosen.effort}` : ''} (${why})`)
+    const response = await send(routed)
+    if ('value' in response && response.value?.status === 400 && isThreadSwitch) step.expectsThreadResend = true
+    return response
   }).catch(($, e, next) => next(e)) // A routing failure never holds a request back.
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const last = await read($, savings)
-    if (e.props.hasSurvey || !last || last.turn.baseline === 0) return next(e)
+    if (e.props.hasSurvey || !last || last.session.baseline === 0) return next(e)
     const { Text } = $.ui.resolve(e)
     const percentSaved = (spend: Spend) => Math.round((1 - spend.routed / spend.baseline) * 100)
+    // The turn's comparison only when a step ran off the default; otherwise it reads 0%.
+    if (!last.turnRouted || last.turn.baseline === 0) {
+      return <Text dimColor>Emissary: session {percentSaved(last.session)}% saved</Text>
+    }
     return (
       <Text dimColor>
         Emissary: this turn {dollars(last.turn.routed)} vs {dollars(last.turn.baseline)} on {last.baselineModel} alone (
