@@ -1,0 +1,13 @@
+{
+  "name": "emissary",
+  "owner": {
+    "name": "Emissary"
+  },
+  "plugins": [
+    {
+      "name": "emissary-router",
+      "source": "./"
+    }
+  ],
+  "description": "Emissary plugins for Claude Code"
+}

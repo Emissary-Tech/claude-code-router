@@ -1,0 +1,32 @@
+{
+  "name": "emissary-router",
+  "version": "0.1.0",
+  "description": "Routes each step of Claude Code between Haiku, Sonnet and Opus with an Emissary Proposal Mode router, inside your own Claude login",
+  "userConfig": {
+    "api_key": {
+      "type": "string",
+      "title": "Emissary API key",
+      "description": "From https://www.withemissary.com/app/settings. Sent only to the Emissary API.",
+      "sensitive": true
+    },
+    "router": {
+      "type": "string",
+      "title": "Router",
+      "description": "Name of your Emissary Proposal Mode router",
+      "default": "claude-code"
+    },
+    "base_url": {
+      "type": "string",
+      "title": "Emissary API URL",
+      "description": "Leave as is unless Emissary tells you otherwise",
+      "default": "https://api.withemissary.com"
+    }
+  },
+  "types": "./types/index.d.ts",
+  "license": "MIT",
+  "author": {
+    "name": "Emissary",
+    "url": "https://www.withemissary.com"
+  },
+  "homepage": "https://github.com/emissary-tech/claude-code-router"
+}

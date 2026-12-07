@@ -1,0 +1,10 @@
+// What a turn's model requests cost as routed, and what the same tokens would have
+// cost on the router's default model alone, priced with the router's own prices.
+export type Spend = { routed: number; baseline: number }
+export type Savings = { baselineModel: string; turnId: string; turn: Spend; session: Spend }
+
+declare module 'claude-code' {
+  interface PluginState {
+    'emissary-router': { savings: Savings | null }
+  }
+}
