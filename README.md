@@ -26,8 +26,9 @@ plugin.
 2. Go to [Settings](https://www.withemissary.com/app/settings) and create an API key.
    Copy it: you'll paste it into the plugin in step 3.
 
-Emissary charges a small routing fee for each step it routes, paid from your
-Emissary credits. Your Claude usage itself is billed by Anthropic as usual.
+Emissary charges a routing fee of $0.07 per million input tokens (1.75% of
+Opus's input price), paid from your Emissary credits. Your Claude subscription
+is used as normal.
 
 ### 2. Create the router
 
