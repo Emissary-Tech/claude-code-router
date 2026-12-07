@@ -135,6 +135,46 @@ async function record($: EngineInterface, emissary: Emissary, turnId: string, is
   })
 }
 
+// A field of the billing header Claude Code puts first in a request's system prompt
+// ("x-anthropic-billing-header: ...; cc_prev_req=req_...; cc_is_subagent=true").
+function billingField(request: Record<string, unknown>, name: string) {
+  const first = Array.isArray(request.system) ? (request.system[0] as { text?: unknown } | undefined) : undefined
+  const header = typeof first?.text === 'string' && first.text.startsWith('x-anthropic-billing-header:') ? first.text : ''
+  return new RegExp(`(?:^|[;:]\\s*)${name}=([^;\\s]+)`).exec(header)?.[1]
+}
+
+// Every string in a request's messages, for finding a subagent's prompt in it.
+function textsOf(value: unknown, into: string[] = []): string[] {
+  if (typeof value === 'string') into.push(value)
+  else if (Array.isArray(value)) value.forEach(v => textsOf(v, into))
+  else if (value && typeof value === 'object') Object.values(value).forEach(v => textsOf(v, into))
+  return into
+}
+
+// The step a model request belongs to, by what the request carries; undefined when it
+// can't be told, and the request then goes out unrouted.
+//
+// A request names its loop's previous request (cc_prev_req, which a retry repeats), so
+// it belongs to that loop's waiting step: a loop runs one step at a time. A loop's first
+// request names none: the main loop's is the one not marked as a subagent's, and a
+// subagent's is matched by its prompt when several subagents start at once.
+async function stepFor($: EngineInterface, request: Record<string, unknown>, waiting: Step[], loopOfRequest: Map<string, string>) {
+  const previous = billingField(request, 'cc_prev_req')
+  const loop = previous === undefined ? undefined : loopOfRequest.get(previous)
+  if (loop !== undefined) return waiting.find(s => s.loop === loop)
+  if (billingField(request, 'cc_is_subagent') !== 'true') return waiting.find(s => s.loop === 'main')
+  const starting = waiting.filter(s => s.loop !== 'main' && !s.sent)
+  if (starting.length <= 1) return starting[0]
+  const text = textsOf(request.messages).join('\n')
+  const matches: Step[] = []
+  for (const step of starting) {
+    const history = await $.session.messages({ agentId: step.agentId })
+    const prompt = 'deny' in history ? undefined : history.find(m => m.role === 'user')?.text?.trim().slice(0, 500)
+    if (prompt && text.includes(prompt)) matches.push(step)
+  }
+  return matches.length === 1 ? matches[0] : undefined
+}
+
 export const register: Register = (on, options) => {
   const apiKey = typeof options.api_key === 'string' ? options.api_key : ''
   const router = typeof options.router === 'string' ? options.router : 'claude-code'
@@ -150,6 +190,10 @@ export const register: Register = (on, options) => {
   const prefixes = new Map<string, Prefix>()
   // Each loop's current thread, as this mod last created it.
   const threads = new Map<string, ThreadPin>()
+  // Anthropic's id for each loop's latest request, and the reverse, so a request that
+  // names it (cc_prev_req) is matched to its loop.
+  const loopOfRequest = new Map<string, string>()
+  const lastRequestOf = new Map<string, string>()
 
   on('turn.step', async function* ($, e, next) {
     if (!apiKey) return yield* next(e)
@@ -193,7 +237,7 @@ export const register: Register = (on, options) => {
     // A step's model requests carry a thread; the engine's side requests do not. A step
     // stays waiting until it ends, so a resend of it (a retry) meets the same step.
     if (!thread) return next(e)
-    const step = waiting.find(s => !s.sent) ?? waiting[0]
+    const step = await stepFor($, request, waiting, loopOfRequest)
     if (!step) return next(e)
     const isResend = step.sent === true
     step.sent = true
@@ -242,12 +286,24 @@ export const register: Register = (on, options) => {
     const chosen: Candidate | undefined =
       proposal?.candidates[step.pick] ?? (fallback ? { model: fallback.baselineModel, model_id: fallback.baselineModelId } : proposal?.candidates.at(-1))
     const pin = threads.get(step.loop)
-    const send = (routed: Record<string, unknown>) =>
-      next({ ...e, init: { ...e.init, headers: sendHeaders, body: JSON.stringify(routed) } })
+    const send = async (routed: Record<string, unknown>) => {
+      const response = await next({ ...e, init: { ...e.init, headers: sendHeaders, body: JSON.stringify(routed) } })
+      // Only an answered request becomes the one the loop's next names; a refused one's
+      // resend names the same request as before.
+      const answered = 'value' in response && response.value?.ok === true
+      const requestId = answered ? response.value?.headers['request-id'] : undefined
+      if (requestId) {
+        const replaced = lastRequestOf.get(step.loop)
+        if (replaced) loopOfRequest.delete(replaced)
+        lastRequestOf.set(step.loop, requestId)
+        loopOfRequest.set(requestId, step.loop)
+      }
+      return response
+    }
     if (!proposal || !chosen) {
       if (!refused) $.ui.status('emissary: no proposal in time, kept the model')
       // A continuation keeps what its thread was created with; a new thread the session's.
-      return thread.type === 'continue' && pin ? send({ ...request, ...pin }) : next(e)
+      return send(thread.type === 'continue' && pin ? { ...request, ...pin } : request)
     }
 
     step.decisionId = proposal.decision_id
