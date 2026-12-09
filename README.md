@@ -94,10 +94,26 @@ marketplace with `emissary-tech/claude-code-router`, then Add plugin.
 
 The plugin is active as soon as it is installed. Tested on Claude Code 2.1.337.
 
-## What you'll see
+### 4. Configure plugin settings
 
-- **The status line** shows each step's model and effort and why Emissary chose
-  it, for example `emissary: claude-haiku-5-5 @low (cheapest_confident)`.
+In your Claude session, run the following command and enter the details as shown below. It should pull your API key without listing it from Step 2, but you will need to add your Router Name and API URL:
+
+```
+/plugin configure emissary-router@emissary
+```
+
+| Setting          | What to enter                                                                                                                                                                                                  |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Emissary API key | The key you created                                                                                                                                                                                            |
+| Router           | The **name** of the router you created in step 2, exactly as it appears in Emissary. In the example, we use `claude-code`. If it doesn't match a Proposal Mode router in your account, nothing will be routed. |
+| Emissary API URL | `https://api.withemissary.com`                                                                                                                                                                                 |
+
+**After any change to these settings, run `/reload-plugins`** (or restart Claude
+Code). Until then, the session keeps using the old settings.
+
+## What you'll see when its running
+
+- **When you send a prompt in your Claude Code session, status line** shows each step's model and effort and why Emissary chose it, for example `emissary: claude-haiku-5-5 @low (cheapest_confident)`.
 - **The savings line** above the prompt compares what the session cost as
   routed against the same tokens on the router's default model alone, using
   your router's prices. When a step of the turn ran on a model other than the
