@@ -99,9 +99,9 @@ The plugin is active as soon as it is installed. Tested on Claude Code 2.1.337.
 - **The status line** shows each step's model and effort and why Emissary chose
   it, for example `emissary: claude-haiku-5-5 @low (cheapest_confident)`.
 - **The savings line** above the prompt compares what the session cost as
-  routed against the same tokens on the router's default model alone, using
-  your router's prices. When a step of the turn ran on a model other than the
-  default, it shows the turn's comparison too. It is an estimate: a single model would write
+  routed against the same tokens on the priciest model enabled in your router
+  alone, using your router's prices. When a step of the turn ran on a model
+  other than that one, it shows the turn's comparison too. It is an estimate: a single model would write
   answers of its own length and read more from its prompt cache.
 
 ## When something goes wrong

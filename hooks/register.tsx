@@ -19,7 +19,7 @@ import type { Savings, Spend } from '../types'
 // session's own history, and the system prompt and tools of the thread's first request.
 //
 // A band above the prompt shows what the turn cost as routed against the same tokens on
-// the router's default model alone, priced with the router's own prices. It is an
+// the router's priciest enabled model alone, priced with the router's own prices. It is an
 // estimate: a single model would have read more from its prompt cache and written
 // answers of its own length.
 
@@ -47,8 +47,11 @@ type ThreadPin = { model: unknown; output_config: unknown }
 type Prefix = { system?: unknown; tools?: unknown }
 // Dollars per million tokens.
 type Price = { input: number; output: number; cacheRead: number; cacheWrite: number }
-type RouterModel = { name: string; model_id?: string; input_per_mtok: number; output_per_mtok: number; cache_read_per_mtok: number; cache_write_per_mtok: number }
-type Pricing = { baselineModel: string; baselineModelId: string; baseline: Price; byModelId: Map<string, Price> }
+type RouterModel = { name: string; model_id?: string; enabled?: boolean; input_per_mtok: number; output_per_mtok: number; cache_read_per_mtok: number; cache_write_per_mtok: number }
+type ModelRef = { name: string; modelId: string }
+// baseline: the router's priciest enabled model, the savings anchor as on the platform.
+// default: where a step goes past the end of the ranking.
+type Pricing = { baseline: ModelRef; baselinePrice: Price; default: ModelRef; byModelId: Map<string, Price> }
 
 const savings = atom({ plugin: 'emissary-router', key: 'savings' } as const, null)
 const NO_SPEND: Spend = { routed: 0, baseline: 0 }
@@ -96,17 +99,23 @@ function loadPricing($: EngineInterface, emissary: Emissary) {
     .fetch(`${emissary.baseUrl}/v1/routers/${encodeURIComponent(emissary.router)}`, { headers: emissary.headers })
     .then(r => {
       const config = r.ok ? (JSON.parse(r.text) as { default: string; target_models: RouterModel[] }) : undefined
-      const byName = new Map<string, Price>()
       const byModelId = new Map<string, Price>()
       for (const m of config?.target_models ?? []) {
         const price = { input: m.input_per_mtok, output: m.output_per_mtok, cacheRead: m.cache_read_per_mtok, cacheWrite: m.cache_write_per_mtok }
-        byName.set(m.name, price)
         byModelId.set(anthropicModelId(m.model_id ?? m.name), price)
       }
-      const baseline = config && byName.get(config.default)
-      if (!config || !baseline) throw new Error('no prices')
-      const fallback = config.target_models.find(m => m.name === config.default)
-      return { baselineModel: config.default, baselineModelId: anthropicModelId(fallback?.model_id ?? config.default), baseline, byModelId }
+      const ref = (m: RouterModel): ModelRef => ({ name: m.name, modelId: anthropicModelId(m.model_id ?? m.name) })
+      // Ranked by list price (input + output per million tokens), ties by name, as the platform ranks them.
+      const priciest = (config?.target_models ?? [])
+        .filter(m => m.enabled !== false)
+        .reduce<RouterModel | undefined>((top, m) => {
+          if (!top) return m
+          const [a, b] = [m.input_per_mtok + m.output_per_mtok, top.input_per_mtok + top.output_per_mtok]
+          return a > b || (a === b && m.name > top.name) ? m : top
+        }, undefined)
+      const defaultModel = config?.target_models.find(m => m.name === config.default)
+      if (!priciest || !defaultModel) throw new Error('no prices')
+      return { baseline: ref(priciest), baselinePrice: byModelId.get(ref(priciest).modelId)!, default: ref(defaultModel), byModelId }
     })
     .catch(() => {
       pricing = undefined
@@ -122,13 +131,13 @@ async function record($: EngineInterface, emissary: Emissary, turnId: string, is
   const price = prices?.byModelId.get(usage.model)
   if (!prices || !price) return
   const routed = costOf(price, usage)
-  const baseline = costOf(prices.baseline, usage)
+  const baseline = costOf(prices.baselinePrice, usage)
   await update($, savings, (last: Savings | null) => {
     const isNewTurn = !last || (isMain && last.turnId !== turnId)
     return {
-      baselineModel: prices.baselineModel,
+      baselineModel: prices.baseline.name,
       turnId: isNewTurn ? turnId : last.turnId,
-      turnRouted: (!isNewTurn && last.turnRouted === true) || usage.model !== prices.baselineModelId,
+      turnRouted: (!isNewTurn && last.turnRouted === true) || usage.model !== prices.baseline.modelId,
       turn: add(isNewTurn ? NO_SPEND : last.turn, routed, baseline),
       session: add(last?.session ?? NO_SPEND, routed, baseline),
     }
@@ -284,7 +293,7 @@ export const register: Register = (on, options) => {
     // Past the end of the ranking, the router's default.
     const fallback = isResend && step.pick >= (proposal?.candidates.length ?? 0) ? await loadPricing($, emissary) : undefined
     const chosen: Candidate | undefined =
-      proposal?.candidates[step.pick] ?? (fallback ? { model: fallback.baselineModel, model_id: fallback.baselineModelId } : proposal?.candidates.at(-1))
+      proposal?.candidates[step.pick] ?? (fallback ? { model: fallback.default.name, model_id: fallback.default.modelId } : proposal?.candidates.at(-1))
     const pin = threads.get(step.loop)
     const send = async (routed: Record<string, unknown>) => {
       const response = await next({ ...e, init: { ...e.init, headers: sendHeaders, body: JSON.stringify(routed) } })
@@ -337,7 +346,7 @@ export const register: Register = (on, options) => {
     if (e.props.hasSurvey || !last || last.session.baseline === 0) return next(e)
     const { Text } = $.ui.resolve(e)
     const percentSaved = (spend: Spend) => Math.round((1 - spend.routed / spend.baseline) * 100)
-    // The turn's comparison only when a step ran off the default; otherwise it reads 0%.
+    // The turn's comparison only when a step ran off the baseline model; otherwise it reads 0%.
     if (!last.turnRouted || last.turn.baseline === 0) {
       return <Text dimColor>Emissary: session {percentSaved(last.session)}% saved</Text>
     }
