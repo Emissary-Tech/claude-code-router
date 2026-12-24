@@ -48,7 +48,8 @@ type Step = {
   // Which candidate the step is on: a failed send moves it to the next, then the default.
   pick: number
   // Set when the last send changed a thread's model or effort, which Anthropic refuses
-  // with a 400: the engine's resend as a new thread stays on the same candidate.
+  // with a 400, or continued from a local answer, which Anthropic never saw and refuses
+  // with a 404: the engine's resend as a new thread stays on the same candidate.
   expectsThreadResend?: boolean
   // Whether the last send went to the local server.
   isLocal?: boolean
@@ -313,6 +314,7 @@ export const register: Register = (on, options) => {
     const send = async (routed: Record<string, unknown>) => {
       step.isLocal = false
       const response = await next({ ...e, init: { ...e.init, headers: sendHeaders, body: JSON.stringify(routed) } })
+      if (localUrl && thread.type === 'continue' && 'value' in response && response.value?.status === 404) step.expectsThreadResend = true
       // Only an answered request becomes the one the loop's next names; a refused one's
       // resend names the same request as before.
       const answered = 'value' in response && response.value?.ok === true

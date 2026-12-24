@@ -56,3 +56,30 @@ test('a conversation that cannot be read stays on Claude', async () => {
   await run.step([[create, 200]], HAIKU_USAGE)
   expect(routes(run)).toEqual([[ANTHROPIC, 'claude-haiku-5-5']])
 })
+
+for (const failure of ['refused', 400, 404, 500] as const) {
+  test(`a local server that answers ${failure} hands the step to Claude`, async () => {
+    const run = engine({ local_url: LOCAL })
+    await run.step([[proceed, failure], [proceed, 200]], HAIKU_USAGE)
+    expect(routes(run)).toEqual([[LOCAL_MESSAGES, 'qwen4-35b-a3b'], [ANTHROPIC, 'claude-haiku-5-5']])
+  })
+}
+
+test('the thread Anthropic never saw is resent on the same candidate', async () => {
+  const run = engine({ local_url: LOCAL }, CLAUDE)
+  await run.step([[proceed, 404], [create, 200]], HAIKU_USAGE)
+  expect(routes(run)).toEqual([[ANTHROPIC, 'claude-haiku-5-5'], [ANTHROPIC, 'claude-haiku-5-5']])
+})
+
+test('the same holds when the router did not answer', async () => {
+  const run = engine({ local_url: LOCAL }, CLAUDE)
+  run.world.routeFailures = 1
+  await run.step([[proceed, 404], [create, 200]], HAIKU_USAGE)
+  expect(routes(run)[1]).toEqual([ANTHROPIC, 'claude-haiku-5-5'])
+})
+
+test('without a local server a 404 moves on as before', async () => {
+  const run = engine({}, CLAUDE)
+  await run.step([[proceed, 404], [create, 200]], HAIKU_USAGE)
+  expect(routes(run)[1]).toEqual([ANTHROPIC, 'claude-opus-5-5'])
+})
