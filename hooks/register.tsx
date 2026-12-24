@@ -7,7 +7,9 @@ import type { Savings, Spend } from '../types'
 // exact request Claude Code is about to send Anthropic to an Emissary proposal-mode
 // router, and switch its model to the router's first candidate. Emissary only proposes:
 // the request still goes to Anthropic, at Anthropic's URL, on the session's own login.
-// Any failure or a slow answer sends the request unchanged.
+// Any failure or a slow answer sends the request unchanged. The one exception is a step
+// proposed for LOCAL_MODEL when the person set a local server's URL: that one goes to
+// their server, with the whole conversation and none of the request's headers.
 //
 // Two hooks share the work. `http.fetch` sees the request's exact bytes (system prompt,
 // tools, every message), so it asks the router and rewrites the model. `turn.step`
@@ -27,6 +29,13 @@ const ROUTE_TIMEOUT_MS = 1500
 // Request headers that carry a credential never leave for Emissary.
 const CREDENTIAL_HEADERS = new Set(['authorization', 'x-api-key', 'cookie', 'proxy-authorization'])
 
+// The model a local server runs. Anthropic has no such model, so without a server it is
+// passed over.
+const LOCAL_MODEL = 'qwen4-35b-a3b'
+// Claude Code asks for up to 128,000 output tokens. The router counts them against a
+// model's context window, which would rule out every local server of that size or less.
+const LOCAL_MAX_TOKENS = 8000
+
 type Candidate = { model: string; model_id?: string; effort?: string }
 type Proposal = { decision_id: string; reason?: string; candidates: Candidate[] }
 // One model request of a turn in flight, waiting for the decision its send was given.
@@ -41,6 +50,8 @@ type Step = {
   // Set when the last send changed a thread's model or effort, which Anthropic refuses
   // with a 400: the engine's resend as a new thread stays on the same candidate.
   expectsThreadResend?: boolean
+  // Whether the last send went to the local server.
+  isLocal?: boolean
 }
 // What a thread was created with: Anthropic refuses a continuation that changes them.
 type ThreadPin = { model: unknown; output_config: unknown }
@@ -67,6 +78,10 @@ const dollars = (amount: number) => `$${amount.toFixed(amount < 1 ? 4 : 2)}`
 
 // Anthropic's API ids use dashes ("claude-haiku-5-5"); routers may list "claude-haiku-5.5".
 const anthropicModelId = (id: string) => (id.startsWith('claude-') ? id.replace(/\./g, '-') : id)
+
+const isLocal = (candidate: Candidate) => (candidate.model_id ?? candidate.model) === LOCAL_MODEL
+const localMaxTokens = (request: Record<string, unknown>) =>
+  typeof request.max_tokens === 'number' ? Math.min(request.max_tokens, LOCAL_MAX_TOKENS) : LOCAL_MAX_TOKENS
 
 type Emissary = { baseUrl: string; router: string; headers: Record<string, string> }
 
@@ -135,11 +150,13 @@ async function record($: EngineInterface, emissary: Emissary, turnId: string, is
   })
 }
 
+const isBillingHeader = (text: unknown): text is string => typeof text === 'string' && text.startsWith('x-anthropic-billing-header:')
+
 // A field of the billing header Claude Code puts first in a request's system prompt
 // ("x-anthropic-billing-header: ...; cc_prev_req=req_...; cc_is_subagent=true").
 function billingField(request: Record<string, unknown>, name: string) {
   const first = Array.isArray(request.system) ? (request.system[0] as { text?: unknown } | undefined) : undefined
-  const header = typeof first?.text === 'string' && first.text.startsWith('x-anthropic-billing-header:') ? first.text : ''
+  const header = isBillingHeader(first?.text) ? first.text : ''
   return new RegExp(`(?:^|[;:]\\s*)${name}=([^;\\s]+)`).exec(header)?.[1]
 }
 
@@ -179,6 +196,7 @@ export const register: Register = (on, options) => {
   const apiKey = typeof options.api_key === 'string' ? options.api_key : ''
   const router = typeof options.router === 'string' ? options.router : 'claude-code'
   const baseUrl = (typeof options.base_url === 'string' ? options.base_url : 'https://api.withemissary.com').replace(/\/+$/, '')
+  const localUrl = typeof options.local_url === 'string' ? options.local_url.trim().replace(/\/+$/, '') : ''
   const emissaryHeaders = { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` }
   const emissary: Emissary = { baseUrl, router, headers: emissaryHeaders }
 
@@ -271,22 +289,29 @@ export const register: Register = (on, options) => {
       .fetch(`${baseUrl}/v1/route`, {
         method: 'POST',
         headers: emissaryHeaders,
-        body: JSON.stringify({ router, body: routeBody, headers, session_id: step.agentId ? `${sessionId}:${step.agentId}` : sessionId }),
+        body: JSON.stringify({ router, body: localUrl ? { ...routeBody, max_tokens: localMaxTokens(request) } : routeBody, headers, session_id: step.agentId ? `${sessionId}:${step.agentId}` : sessionId }),
       })
       .then(async r => {
-        if (r.ok) return JSON.parse(r.text) as Proposal
+        if (r.ok) {
+          const answer = JSON.parse(r.text) as Proposal
+          return localUrl ? answer : { ...answer, candidates: answer.candidates.filter(c => !isLocal(c)) }
+        }
         refused = true
         await alertRefusal($, r.status)
         return undefined
       })
       .catch(() => undefined)
     const proposal = await Promise.race([ask, $.clock.sleep(ROUTE_TIMEOUT_MS).then(() => undefined)])
-    // Past the end of the ranking, the router's default.
-    const fallback = isResend && step.pick >= (proposal?.candidates.length ?? 0) ? await loadPricing($, emissary) : undefined
-    const chosen: Candidate | undefined =
-      proposal?.candidates[step.pick] ?? (fallback ? { model: fallback.baselineModel, model_id: fallback.baselineModelId } : proposal?.candidates.at(-1))
+    const choose = async (): Promise<Candidate | undefined> => {
+      // Past the end of the ranking, the router's default.
+      const isPastEnd = (isResend || step.pick > 0) && step.pick >= (proposal?.candidates.length ?? 0)
+      const fallback = isPastEnd ? await loadPricing($, emissary) : undefined
+      return proposal?.candidates[step.pick] ?? (fallback ? { model: fallback.baselineModel, model_id: fallback.baselineModelId } : proposal?.candidates.at(-1))
+    }
+    let chosen = await choose()
     const pin = threads.get(step.loop)
     const send = async (routed: Record<string, unknown>) => {
+      step.isLocal = false
       const response = await next({ ...e, init: { ...e.init, headers: sendHeaders, body: JSON.stringify(routed) } })
       // Only an answered request becomes the one the loop's next names; a refused one's
       // resend names the same request as before.
@@ -299,6 +324,33 @@ export const register: Register = (on, options) => {
         loopOfRequest.set(requestId, step.loop)
       }
       return response
+    }
+    const why = step.pick > 0 ? 'fallback after a failed send' : (proposal?.reason ?? 'proposed')
+    if (proposal && chosen && isLocal(chosen)) {
+      // Always the session's history, even when the request carries every message: the
+      // two differ in form, and one form keeps the local server's prompt cache.
+      const messages = await $.session.messages({ as: 'api', agentId: step.agentId })
+      if (!('deny' in messages)) {
+        step.decisionId = proposal.decision_id
+        step.candidates = proposal.candidates
+        step.isLocal = true
+        $.ui.status(`emissary: ${LOCAL_MODEL} on your local server (${why})`)
+        const { system = request.system, tools = request.tools } = prefixes.get(step.loop) ?? {}
+        const body = {
+          model: LOCAL_MODEL,
+          max_tokens: localMaxTokens(request),
+          stream: request.stream,
+          // The billing header changes with every request, which would undo that cache.
+          system: Array.isArray(system) ? system.filter(block => !isBillingHeader(block?.text)) : system,
+          tools,
+          messages,
+        }
+        // Only these headers: the engine's own carry the person's Claude login.
+        return next({ url: `${localUrl}/v1/messages`, init: { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } })
+      }
+      step.pick += 1
+      chosen = await choose()
+      if (chosen && isLocal(chosen)) chosen = undefined
     }
     if (!proposal || !chosen) {
       if (!refused) $.ui.status('emissary: no proposal in time, kept the model')
@@ -325,7 +377,6 @@ export const register: Register = (on, options) => {
       thread.type === 'continue' &&
       (current.model !== created.model || JSON.stringify(current.output_config) !== JSON.stringify(created.output_config))
     if (thread.type !== 'continue') threads.set(step.loop, created)
-    const why = step.pick > 0 ? 'fallback after a failed send' : (proposal.reason ?? 'proposed')
     $.ui.status(`emissary: ${model}${chosen.effort ? ` @${chosen.effort}` : ''} (${why})`)
     const response = await send(routed)
     if ('value' in response && response.value?.status === 400 && isThreadSwitch) step.expectsThreadResend = true
