@@ -20,6 +20,11 @@
       "title": "Emissary API URL",
       "description": "Leave as is unless Emissary tells you otherwise",
       "default": "https://api.withemissary.com"
+    },
+    "local_url": {
+      "type": "string",
+      "title": "Local model server URL (optional)",
+      "description": "Runs the steps your router gives to qwen4-35b-a3b on your own server, for example http://127.0.0.1:8080. The server must support the Anthropic Messages API (/v1/messages). Leave empty to use Claude only."
     }
   },
   "types": "./types/index.d.ts",
