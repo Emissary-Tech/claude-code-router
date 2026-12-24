@@ -182,18 +182,18 @@ function textsOf(value: unknown, into: string[] = []): string[] {
 //
 // A request names its loop's previous request (cc_prev_req, which a retry repeats), so
 // it belongs to that loop's waiting step: a loop runs one step at a time. A loop's first
-// request names none: the main loop's is the one not marked as a subagent's, and a
-// subagent's is matched by its prompt when several subagents start at once.
+// request names none, nor does its retry: the main loop's is the one not marked as a
+// subagent's, and a subagent's is matched by its prompt when several are waiting.
 async function stepFor($: EngineInterface, request: Record<string, unknown>, waiting: Step[], loopOfRequest: Map<string, string>) {
   const previous = billingField(request, 'cc_prev_req')
   const loop = previous === undefined ? undefined : loopOfRequest.get(previous)
   if (loop !== undefined) return waiting.find(s => s.loop === loop)
   if (billingField(request, 'cc_is_subagent') !== 'true') return waiting.find(s => s.loop === 'main')
-  const starting = waiting.filter(s => s.loop !== 'main' && !s.sent)
-  if (starting.length <= 1) return starting[0]
+  const subagents = waiting.filter(s => s.loop !== 'main')
+  if (subagents.length <= 1) return subagents[0]
   const text = textsOf(request.messages).join('\n')
   const matches: Step[] = []
-  for (const step of starting) {
+  for (const step of subagents) {
     const history = await $.session.messages({ agentId: step.agentId })
     const prompt = 'deny' in history ? undefined : history.find(m => m.role === 'user')?.text?.trim().slice(0, 500)
     if (prompt && text.includes(prompt)) matches.push(step)
@@ -235,10 +235,12 @@ export const register: Register = (on, options) => {
       const at = waiting.indexOf(step)
       if (at !== -1) waiting.splice(at, 1)
     }
-    // A local server may call its model by another name.
-    const stepUsage = response.usage && step.isLocal ? { ...response.usage, model: LOCAL_MODEL } : response.usage
+    // A local server may call its model by another name. A Claude one means that a retry
+    // this hook could not match to its step answered instead.
+    const isLocalAnswer = step.isLocal === true && response.usage?.model.startsWith('claude-') === false
+    const stepUsage = response.usage && isLocalAnswer ? { ...response.usage, model: LOCAL_MODEL } : response.usage
     if (stepUsage) {
-      const baselineUsage = step.isLocal ? withCached(stepUsage, contextOf.get(step.loop) ?? 0) : stepUsage
+      const baselineUsage = isLocalAnswer ? withCached(stepUsage, contextOf.get(step.loop) ?? 0) : stepUsage
       contextOf.set(step.loop, inputOf(stepUsage) + stepUsage.output_tokens)
       await record($, emissary, e.turnId, e.agentId === undefined, stepUsage, baselineUsage).catch(() => undefined)
     }
@@ -348,12 +350,15 @@ export const register: Register = (on, options) => {
       // Always the session's history, even when the request carries every message: the
       // two differ in form, and one form keeps the local server's prompt cache.
       const messages = await $.session.messages({ as: 'api', agentId: step.agentId })
-      if (!('deny' in messages)) {
+      // Unknown after the plugin reloads mid-session: a continuation carries neither the
+      // system prompt nor the tools, and the local model can't work without them.
+      const prefix = prefixes.get(step.loop)
+      if (prefix && !('deny' in messages)) {
         step.decisionId = proposal.decision_id
         step.candidates = proposal.candidates
         step.isLocal = true
         $.ui.status(`emissary: ${LOCAL_MODEL} on your local server (${why})`)
-        const { system = request.system, tools = request.tools } = prefixes.get(step.loop) ?? {}
+        const { system, tools } = prefix
         const body = {
           model: LOCAL_MODEL,
           max_tokens: localMaxTokens(request),

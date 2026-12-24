@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { ANTHROPIC, HISTORY, LOCAL, create, engine, proceed, usage } from './harness'
+import { ANTHROPIC, HISTORY, LOCAL, create, engine, proceed, subagent, usage } from './harness'
 
 const CLAUDE = [{ model: 'claude-haiku-5.5' }, { model: 'claude-opus-5.5' }]
 const HAIKU_USAGE = usage('claude-haiku-5-5', 1000, 100)
@@ -60,8 +60,9 @@ test('a conversation that cannot be read stays on Claude', async () => {
 for (const failure of ['refused', 400, 404, 500] as const) {
   test(`a local server that answers ${failure} hands the step to Claude`, async () => {
     const run = engine({ local_url: LOCAL })
+    await run.step([[create, 200]], QWEN_USAGE)
     await run.step([[proceed, failure], [proceed, 200]], HAIKU_USAGE)
-    expect(routes(run)).toEqual([[LOCAL_MESSAGES, 'qwen4-35b-a3b'], [ANTHROPIC, 'claude-haiku-5-5']])
+    expect(routes(run).slice(1)).toEqual([[LOCAL_MESSAGES, 'qwen4-35b-a3b'], [ANTHROPIC, 'claude-haiku-5-5']])
   })
 }
 
@@ -100,7 +101,43 @@ test('a local step is free, against a default model that had the conversation ca
 
 test('a local answer cut short is priced as the Claude model that replaced it', async () => {
   const run = engine({ local_url: LOCAL })
-  await run.step([[proceed, 200], [proceed, 200]], HAIKU_USAGE)
+  await run.step([[create, 200], [create, 200]], HAIKU_USAGE)
   expect(micro(run.savings().turn)).toEqual([150, 6000])
   expect(run.reports[0].model).toBe('claude-haiku-5.5')
+})
+
+test('a retry the plugin does not see is priced as the Claude model that answered', async () => {
+  const run = engine({ local_url: LOCAL })
+  await run.step([[create, 404], [{ ...create, thread: undefined }, 200]], HAIKU_USAGE)
+  expect(micro(run.savings().turn)).toEqual([150, 6000])
+  expect(run.reports[0].model).toBe('claude-haiku-5.5')
+})
+
+test("a subagent's failed first local request goes to the next candidate", async () => {
+  const run = engine({ local_url: LOCAL })
+  await run.step([[subagent('task A'), 'refused'], [subagent('task A'), 200]], HAIKU_USAGE, 't', 'a')
+  expect(routes(run)).toEqual([[LOCAL_MESSAGES, 'qwen4-35b-a3b'], [ANTHROPIC, 'claude-haiku-5-5']])
+})
+
+test("a subagent's retry is not taken for another subagent's first request", async () => {
+  const run = engine({ local_url: LOCAL })
+  run.world.histories = { a: [{ role: 'user', text: 'task A' }], b: [{ role: 'user', text: 'task B' }] }
+  let finishA = () => {}
+  const isADone = new Promise<void>(resolve => (finishA = resolve))
+  let b: Promise<void> | undefined
+  const startB = () => {
+    b = run.step([[subagent('task B'), 200, () => isADone]], QWEN_USAGE, 't', 'b')
+  }
+  await run.step([[subagent('task A'), 'refused'], [subagent('task A'), 200, startB]], HAIKU_USAGE, 't', 'a')
+  finishA()
+  await b
+  expect(routes(run)).toEqual([[LOCAL_MESSAGES, 'qwen4-35b-a3b'], [ANTHROPIC, 'claude-haiku-5-5'], [LOCAL_MESSAGES, 'qwen4-35b-a3b']])
+  expect(run.sent[2]?.body.messages).toEqual(run.world.histories.b)
+})
+
+test('a continuation whose system prompt and tools are unknown stays on Claude', async () => {
+  // As after the plugin reloads in the middle of a session.
+  const run = engine({ local_url: LOCAL })
+  await run.step([[proceed, 200]], HAIKU_USAGE)
+  expect(routes(run)).toEqual([[ANTHROPIC, 'claude-haiku-5-5']])
 })

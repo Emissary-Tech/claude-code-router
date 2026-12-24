@@ -114,18 +114,28 @@ local model did.
    Keep reasoning off: Anthropic refuses another model's reasoning, which costs
    an extra request each time Claude takes over.
 
-2. **Add the model to your router**, at a price of 0. In the API, add this to
-   `target_models`:
+2. **Add the model to your router**, at a price of 0. This replaces the router's
+   list of models, so it names all four:
 
-   ```json
-   {
-     "name": "qwen4-35b-a3b",
-     "context_window": 131072,
-     "input_per_mtok": 0,
-     "output_per_mtok": 0,
-     "cache_read_per_mtok": 0,
-     "cache_write_per_mtok": 0
-   }
+   ```sh
+   curl -X PATCH https://api.withemissary.com/v1/routers/claude-code \
+     -H "Authorization: Bearer $EMISSARY_API_KEY" \
+     -H "Content-Type: application/json" \
+     -d '{
+       "target_models": [
+         { "name": "claude-haiku-5.5",  "effort_routing_enabled": true },
+         { "name": "claude-sonnet-5.5", "effort_routing_enabled": true },
+         { "name": "claude-opus-5.5",   "effort_routing_enabled": true },
+         {
+           "name": "qwen4-35b-a3b",
+           "context_window": 131072,
+           "input_per_mtok": 0,
+           "output_per_mtok": 0,
+           "cache_read_per_mtok": 0,
+           "cache_write_per_mtok": 0
+         }
+       ]
+     }'
    ```
 
    Set `context_window` to your server's own limit (`-c` in llama.cpp). A step

@@ -27,6 +27,13 @@ export const proceed = {
 export const usage = (model: string, input: number, output: number, cached = 0) =>
   ({ model, input_tokens: input, output_tokens: output, cache_read_input_tokens: cached, cache_creation_input_tokens: 0 })
 
+// A subagent's first request, which names no previous one.
+export const subagent = (prompt: string) => ({
+  ...create,
+  system: [{ type: 'text', text: 'x-anthropic-billing-header: cc_is_subagent=true;' }, { type: 'text', text: 'You are a subagent.' }],
+  messages: [{ role: 'user', content: prompt }],
+})
+
 type Sent = { url: string; headers: Record<string, string>; body: any }
 // A status, or 'refused' for a connection that fails.
 type Answer = number | 'refused'
@@ -42,13 +49,13 @@ export function engine(options: Record<string, unknown> = {}, candidates: { mode
   const reports: any[] = []
   const statuses: string[] = []
   const state = new Map<string, { value: any; version: number }>()
-  // history: what $.session.messages gives. routeFailures: how many of the next asks to the router fail.
-  const world = { history: HISTORY as unknown, routeFailures: 0 }
+  // histories: a subagent's, by its id. history: what $.session.messages gives. routeFailures: how many of the next asks to the router fail.
+  const world = { history: HISTORY as unknown, histories: {} as Record<string, unknown>, routeFailures: 0 }
   const asked: any[] = []
   const answerJson = (value: unknown) => ({ ok: true, status: 200, headers: {}, text: JSON.stringify(value) })
   const $: any = {
     clock: { now: async () => 0, sleep: () => new Promise(() => undefined) },
-    session: { id: async () => 's', messages: async () => world.history },
+    session: { id: async () => 's', messages: async ({ agentId = '' }: { agentId?: string } = {}) => world.histories[agentId] ?? world.history },
     ui: { status: (text: string) => void statuses.push(text), log: () => undefined, toast: () => undefined },
     state: {
       get: async (ref: { key: string }) => state.get(ref.key) ?? { value: undefined, version: 0 },
@@ -72,9 +79,11 @@ export function engine(options: Record<string, unknown> = {}, candidates: { mode
   }
   let requests = 0
   // One step: each request in turn gets its answer, then the step ends with `stepUsage`.
-  async function step(sends: [request: object, answer: Answer][], stepUsage: object, turnId = 't') {
-    const run = hooks['turn.step']($, { turnId, index: 0 }, async function* () {
-      for (const [request, answer] of sends) {
+  // `before` runs ahead of its request, for steps that overlap.
+  async function step(sends: [request: object, answer: Answer, before?: () => unknown][], stepUsage: object, turnId = 't', agentId?: string) {
+    const run = hooks['turn.step']($, { turnId, index: 0, agentId }, async function* () {
+      for (const [request, answer, before] of sends) {
+        await before?.()
         const next = Object.assign(
           async (e: any) => {
             sent.push({ url: e.url, headers: e.init.headers, body: JSON.parse(e.init.body) })
