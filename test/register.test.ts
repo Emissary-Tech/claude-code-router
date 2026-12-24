@@ -83,3 +83,24 @@ test('without a local server a 404 moves on as before', async () => {
   await run.step([[proceed, 404], [create, 200]], HAIKU_USAGE)
   expect(routes(run)[1]).toEqual([ANTHROPIC, 'claude-opus-5-5'])
 })
+
+// Millionths of a dollar.
+const micro = (spend: { routed: number; baseline: number }) => [Math.round(spend.routed * 1e6), Math.round(spend.baseline * 1e6)]
+
+test('a local step is free, against a default model that had the conversation cached', async () => {
+  const run = engine({ local_url: LOCAL })
+  // The first step falls back to haiku and leaves 1,100 tokens of conversation. The
+  // local one reads 1,500: 1,100 at the cache price, 400 as new input.
+  await run.step([[create, 500], [create, 200]], HAIKU_USAGE)
+  expect(micro(run.savings().turn)).toEqual([150, 6000])
+  await run.step([[proceed, 200]], usage('some-local-name', 1500, 50))
+  expect(micro(run.savings().turn)).toEqual([150, 6000 + 1100 * 0.2 + 400 * 4 + 50 * 20])
+  expect(run.reports.at(-1)).toMatchObject({ model: 'qwen4-35b-a3b', usage: { input_tokens: 1500 } })
+})
+
+test('a local answer cut short is priced as the Claude model that replaced it', async () => {
+  const run = engine({ local_url: LOCAL })
+  await run.step([[proceed, 200], [proceed, 200]], HAIKU_USAGE)
+  expect(micro(run.savings().turn)).toEqual([150, 6000])
+  expect(run.reports[0].model).toBe('claude-haiku-5.5')
+})

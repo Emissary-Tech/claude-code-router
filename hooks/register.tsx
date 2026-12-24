@@ -23,7 +23,9 @@ import type { Savings, Spend } from '../types'
 // A band above the prompt shows what the turn cost as routed against the same tokens on
 // the router's default model alone, priced with the router's own prices. It is an
 // estimate: a single model would have read more from its prompt cache and written
-// answers of its own length.
+// answers of its own length. A local server reports a conversation it has not seen as all
+// new input, so a local step is compared with the default model reading what the loop
+// already held from its cache.
 
 const ROUTE_TIMEOUT_MS = 1500
 // Request headers that carry a credential never leave for Emissary.
@@ -71,6 +73,11 @@ const costOf = (price: Price, usage: TurnUsage) =>
     usage.cache_read_input_tokens * price.cacheRead +
     usage.cache_creation_input_tokens * price.cacheWrite) /
   1e6
+const inputOf = (usage: TurnUsage) => usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens
+const withCached = (usage: TurnUsage, held: number): TurnUsage => {
+  const cached = Math.min(inputOf(usage), held)
+  return { ...usage, input_tokens: inputOf(usage) - cached, cache_read_input_tokens: cached, cache_creation_input_tokens: 0 }
+}
 const add = (spend: Spend, routed: number, baseline: number): Spend => ({
   routed: spend.routed + routed,
   baseline: spend.baseline + baseline,
@@ -132,13 +139,14 @@ function loadPricing($: EngineInterface, emissary: Emissary) {
 }
 
 // Adds a step's cost to the turn's and the session's. A subagent's steps count toward
-// the main loop's turn they ran in.
-async function record($: EngineInterface, emissary: Emissary, turnId: string, isMain: boolean, usage: TurnUsage) {
+// the main loop's turn they ran in. `baselineUsage` is what the default model alone would
+// have used.
+async function record($: EngineInterface, emissary: Emissary, turnId: string, isMain: boolean, usage: TurnUsage, baselineUsage: TurnUsage) {
   const prices = await loadPricing($, emissary)
   const price = prices?.byModelId.get(usage.model)
   if (!prices || !price) return
   const routed = costOf(price, usage)
-  const baseline = costOf(prices.baseline, usage)
+  const baseline = costOf(prices.baseline, baselineUsage)
   await update($, savings, (last: Savings | null) => {
     const isNewTurn = !last || (isMain && last.turnId !== turnId)
     return {
@@ -213,6 +221,8 @@ export const register: Register = (on, options) => {
   // names it (cc_prev_req) is matched to its loop.
   const loopOfRequest = new Map<string, string>()
   const lastRequestOf = new Map<string, string>()
+  // How many tokens each loop's conversation held after its latest step.
+  const contextOf = new Map<string, number>()
 
   on('turn.step', async function* ($, e, next) {
     if (!apiKey) return yield* next(e)
@@ -225,9 +235,15 @@ export const register: Register = (on, options) => {
       const at = waiting.indexOf(step)
       if (at !== -1) waiting.splice(at, 1)
     }
-    if (response.usage) await record($, emissary, e.turnId, e.agentId === undefined, response.usage).catch(() => undefined)
-    if (step.decisionId && response.usage) {
-      const { model: answeredBy, ...usage } = response.usage
+    // A local server may call its model by another name.
+    const stepUsage = response.usage && step.isLocal ? { ...response.usage, model: LOCAL_MODEL } : response.usage
+    if (stepUsage) {
+      const baselineUsage = step.isLocal ? withCached(stepUsage, contextOf.get(step.loop) ?? 0) : stepUsage
+      contextOf.set(step.loop, inputOf(stepUsage) + stepUsage.output_tokens)
+      await record($, emissary, e.turnId, e.agentId === undefined, stepUsage, baselineUsage).catch(() => undefined)
+    }
+    if (step.decisionId && stepUsage) {
+      const { model: answeredBy, ...usage } = stepUsage
       const served = step.candidates?.find(c => anthropicModelId(c.model_id ?? c.model) === answeredBy)?.model ?? answeredBy
       $.ui.log(`emissary: ${step.candidates?.[0]?.model} proposed, ${served} answered`)
       // The endpoint is idempotent, so a lost report needs no retry bookkeeping.
